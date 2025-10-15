@@ -1,0 +1,262 @@
+<!doctype html>
+
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>Mobile Car Racer — Single File</title>
+<style>
+  :root{--bg:#2b7a2b;--road:#333;--lane:#cfcfcf;--player:#0aa;--enemy:#d33;--hud:#fff}
+  html,body{height:100%;margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,'Helvetica Neue',Arial}
+  #gamewrap{display:flex;align-items:center;justify-content:center;height:100%;background:linear-gradient(#5bb75b,#2c8f2c)}
+  canvas{width:100%;max-width:640px;height:calc(100vh - 48px);background:var(--bg);border-radius:12px;box-shadow:0 6px 24px rgba(0,0,0,.35)}
+  #ui{position:fixed;left:50%;transform:translateX(-50%);bottom:8px;max-width:640px;width:94%;display:flex;justify-content:space-between;gap:8px}
+  .btn{flex:1;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);color:#fff;padding:10px 12px;border-radius:10px;text-align:center;user-select:none}
+  .small{font-size:13px;opacity:.95}
+  #pause{position:absolute;left:12px;top:12px;background:rgba(0,0,0,.35);color:#fff;padding:8px 10px;border-radius:8px}
+  #score{position:absolute;right:12px;top:12px;color:var(--hud);background:rgba(0,0,0,.25);padding:8px 10px;border-radius:8px}
+  #overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}
+  #overlay .card{pointer-events:auto;background:rgba(0,0,0,.65);color:#fff;padding:18px;border-radius:12px;text-align:center}
+</style>
+</head>
+<body>
+<div id="gamewrap">
+  <canvas id="c"></canvas>
+  <div id="pause" class="small">Tap buttons or swipe • P2</div>
+  <div id="score" class="small">Score: 0 • High: 0</div>
+  <div id="overlay"></div>
+</div>
+<div id="ui">
+  <div id="leftBtn" class="btn">◀︎</div>
+  <div id="restartBtn" class="btn">Restart</div>
+  <div id="rightBtn" class="btn">▶︎</div>
+</div><script>
+/* Mobile-friendly single-file car racer
+   - responsive canvas
+   - 3 lanes top-down vertical
+   - tap left/right or swipe to change lanes
+   - on-screen buttons for mobile
+   - score + localStorage highscore
+   - optional tilt control (DeviceOrientation)
+*/
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W = 360, H = 640; // logical size, will scale via CSS
+const DPR = Math.max(1, window.devicePixelRatio || 1);
+
+const state = {
+  lanes: 3,
+  lanePad: 28,
+  player: { lane:1, w:48, h:86, y:0 },
+  enemies: [],
+  spawnTimer:0,
+  spawnInterval:800,
+  baseSpeed:3.8,
+  speedInc:0.0025,
+  scroll:0,
+  score:0,
+  high:0,
+  crashed:false,
+  paused:false
+};
+
+function resize(){
+  const wrap = document.getElementById('gamewrap');
+  const maxW = Math.min(window.innerWidth - 16, 640);
+  const maxH = window.innerHeight - 96;
+  // logical size maintain aspect ratio ~9:16
+  const aspect = 9/16;
+  let ww = maxW;
+  let hh = Math.round(ww / aspect);
+  if(hh > maxH){ hh = maxH; ww = Math.round(hh * aspect); }
+  canvas.style.width = ww + 'px';
+  canvas.style.height = hh + 'px';
+  // HiDPI backing store
+  canvas.width = Math.round(ww * DPR);
+  canvas.height = Math.round(hh * DPR);
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  W = ww; H = hh;
+  state.player.y = H - state.player.h - 16;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// lane centers
+function laneCenters(){
+  const roadLeft = state.lanePad;
+  const roadRight = W - state.lanePad;
+  const roadW = roadRight - roadLeft;
+  const arr = [];
+  for(let i=0;i<state.lanes;i++) arr.push(roadLeft + roadW*(i+0.5)/state.lanes);
+  return arr;
+}
+
+// draw
+function draw(){
+  // background grass
+  ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() || '#2b7a2b';
+  ctx.fillRect(0,0,W,H);
+  const roadLeft = state.lanePad, roadW = W - 2*state.lanePad;
+  ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--road').trim() || '#333';
+  ctx.fillRect(roadLeft,0,roadW,H);
+  // lane separators
+  ctx.strokeStyle = 'rgba(255,255,255,0.14)'; ctx.lineWidth = 2;
+  const centers = laneCenters();
+  for(let i=1;i<state.lanes;i++){
+    const x = roadLeft + roadW*(i)/state.lanes;
+    ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke();
+  }
+  // moving lane marks for motion
+  ctx.fillStyle = 'rgba(200,200,200,0.25)';
+  const dashH = 26, gap = 18;
+  for(let i=0;i<state.lanes;i++){
+    const x = centers[i];
+    for(let y = -200 + (state.scroll% (dashH+gap)); y < H; y += dashH+gap){
+      ctx.fillRect(x-6, y, 12, dashH/3);
+    }
+  }
+  // enemies
+  for(const e of state.enemies){
+    ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--enemy').trim() || '#d33';
+    roundRect(ctx, e.x - e.w/2, e.y - e.h/2, e.w, e.h, 8, true, false);
+    // window
+    ctx.fillStyle = 'rgba(200,220,255,0.9)';
+    ctx.fillRect(e.x - e.w*0.25, e.y - e.h*0.42, e.w*0.5, e.h*0.18);
+  }
+  // player
+  const p = state.player;
+  const px = laneCenters()[p.lane];
+  ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--player').trim() || '#0aa';
+  roundRect(ctx, p.x - p.w/2, p.y - p.h/2, p.w, p.h, 8, true, false);
+  // HUD
+  const scoreEl = document.getElementById('score');
+  scoreEl.textContent = `Score: ${state.score} • High: ${state.high}`;
+}
+
+function roundRect(ctx, x, y, w, h, r, fill, stroke){
+  if (typeof r === 'undefined') r = 5;
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+  if(fill) ctx.fill();
+  if(stroke) ctx.stroke();
+}
+
+// game loop
+let last = performance.now();
+function loop(now){
+  const dt = Math.min(40, now - last); last = now;
+  if(!state.paused && !state.crashed){
+    // difficulty
+    state.baseSpeed += state.speedInc;
+    state.spawnTimer += dt;
+    if(state.spawnTimer > state.spawnInterval){ state.spawnTimer = 0; spawnEnemy(); }
+    // update enemies
+    for(let i = state.enemies.length -1; i >=0; i--){
+      const e = state.enemies[i]; e.y += e.speed * (dt/16);
+      if(e.y - e.h/2 > H){ state.enemies.splice(i,1); state.score += 10; }
+      // collision
+      const px = state.player.x, py = state.player.y;
+      if(Math.abs(e.x - px) < (e.w+state.player.w)/2 - 8 && Math.abs(e.y - py) < (e.h+state.player.h)/2 - 12){
+        crash();
+      }
+    }
+    // smooth player x toward lane center
+    const targetX = laneCenters()[state.player.lane];
+    state.player.x += (targetX - state.player.x) * 0.26;
+    state.scroll += state.baseSpeed * (dt/16);
+  }
+  // draw
+  draw();
+  if(!state.crashed) requestAnimationFrame(loop);
+}
+
+function spawnEnemy(){
+  const lane = Math.floor(Math.random()*state.lanes);
+  const centers = laneCenters();
+  const e = { lane, x: centers[lane], y: -80, w: Math.min(66, state.player.w), h: state.player.h, speed: state.baseSpeed + Math.random()*1.6 };
+  // avoid spawning directly on top of another enemy in same lane
+  const same = state.enemies.find(a => a.lane === lane && a.y < 140);
+  if(!same) state.enemies.push(e);
+}
+
+function crash(){
+  state.crashed = true; state.paused = false;
+  if(state.score > state.high){ state.high = state.score; localStorage.setItem('racer_high', state.high); }
+  showOverlay(`CRASHED\nScore: ${state.score}\nHigh: ${state.high}\nTap Restart`, true);
+}
+
+function showOverlay(text, showRestart){
+  const o = document.getElementById('overlay');
+  o.innerHTML = `<div class=\"card\"><div style=\"white-space:pre-line;font-size:18px;margin-bottom:8px\">${text}</div>${showRestart?'<button id=\"ovrRestart\">Restart</button>':''}</div>`;
+  o.style.pointerEvents = 'auto';
+  if(showRestart) document.getElementById('ovrRestart').addEventListener('click', restart);
+}
+
+function hideOverlay(){ const o = document.getElementById('overlay'); o.innerHTML=''; o.style.pointerEvents='none'; }
+
+function restart(){
+  state.enemies = []; state.spawnTimer = 0; state.baseSpeed = 3.8; state.score = 0; state.crashed = false; state.paused = false; state.scroll = 0; hideOverlay(); requestAnimationFrame(loop);
+}
+
+// input: buttons
+document.getElementById('leftBtn').addEventListener('click', ()=>{ if(state.crashed) return; moveLeft(); });
+document.getElementById('rightBtn').addEventListener('click', ()=>{ if(state.crashed) return; moveRight(); });
+document.getElementById('restartBtn').addEventListener('click', ()=>{ restart(); });
+
+// swipe / tap
+let touchStartX = null, touchStartY = null, touchStartT = 0;
+canvas.addEventListener('touchstart', e=>{
+  const t = e.touches[0]; touchStartX = t.clientX; touchStartY = t.clientY; touchStartT = performance.now();
+});
+canvas.addEventListener('touchend', e=>{
+  const t = e.changedTouches[0]; const dx = t.clientX - touchStartX; const dy = t.clientY - touchStartY; const dt = performance.now() - touchStartT;
+  // swipe detection
+  if(Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy)){
+    if(dx < 0) moveLeft(); else moveRight();
+  } else {
+    // tap: left or right half
+    const rect = canvas.getBoundingClientRect();
+    const xRel = t.clientX - rect.left;
+    if(xRel < rect.width/2) moveLeft(); else moveRight();
+  }
+});
+
+// keyboard for desktop
+window.addEventListener('keydown', e=>{
+  if(e.key === 'ArrowLeft' || e.key === 'a') moveLeft();
+  if(e.key === 'ArrowRight' || e.key === 'd') moveRight();
+  if(e.key === 'p') state.paused = !state.paused;
+  if(e.key === 'r') restart();
+});
+
+function moveLeft(){ if(state.player.lane > 0) state.player.lane--; }
+function moveRight(){ if(state.player.lane < state.lanes-1) state.player.lane++; }
+
+// tilt control (optional) — gentle steering by tilting phone
+if(window.DeviceOrientationEvent){
+  window.addEventListener('deviceorientation', e=>{
+    if(e.gamma == null) return; // not supported
+    // gamma roughly -90..90 (left/right)
+    const g = Math.max(-30, Math.min(30, e.gamma));
+    // map to lane index (smooth)
+    const t = (g + 30)/60 * (state.lanes - 1);
+    state.player.lane = Math.round(t);
+  });
+}
+
+// load highscore
+state.high = parseInt(localStorage.getItem('racer_high') || '0',10);
+// initialize player.x
+state.player.x = laneCenters()[state.player.lane];
+
+// start loop
+requestAnimationFrame(loop);
+
+</script></body>
+</html>
